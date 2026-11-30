@@ -5,17 +5,24 @@ invoking their domain behavior. Domain invariants stay inside the aggregates
 and value objects.
 """
 
+import hmac
+import os
+from datetime import UTC, datetime
+
 from iam.application.errors import (
     DeviceAlreadyRegistered,
     DeviceNotFound,
     UserAuthenticationRequired,
     UserNotAuthorized,
 )
-from iam.application.outbound_services import TokenVerifier
-from iam.domain.entities import Device
-from iam.domain.repositories import DeviceRepository
+from iam.application.outbound_services import GalleryDeviceClient, TokenVerifier
+from iam.domain.entities import DetectedNode, Device, GalleryDevice
+from iam.domain.repositories import DetectedNodeRepository, DeviceRepository, GalleryDeviceRepository
 from iam.domain.value_objects import AuthenticatedUser, DeviceType
+from iam.infrastructure.clients import BackendGalleryDeviceClient
+from iam.infrastructure.repositories import DetectedNodeRepository as DetectedNodeRepositoryImpl
 from iam.infrastructure.repositories import DeviceRepository as DeviceRepositoryImpl
+from iam.infrastructure.repositories import GalleryDeviceRepository as GalleryDeviceRepositoryImpl
 
 
 class DeviceApplicationService:
@@ -131,6 +138,76 @@ class DeviceApplicationService:
         """
         if not operator.can_manage_devices():
             raise UserNotAuthorized("Only the gallery administrator manages devices")
+
+
+class GalleryDeviceApplicationService:
+    """Use cases of the nodes that present the gallery node key.
+
+    Every node of the gallery is flashed with the same key (``EDGE_NODE_KEY``)
+    and identifies itself with its serial number. A node is accepted once the
+    administrator registers that serial number in a stand from the web
+    application; until then it is reported to the REST API as detected.
+    """
+
+    def __init__(
+        self,
+        gallery_device_repository: GalleryDeviceRepository | None = None,
+        detected_node_repository: DetectedNodeRepository | None = None,
+        client: GalleryDeviceClient | None = None,
+        node_key: str | None = None,
+    ):
+        """Initialise the service with its repositories, its client and the gallery node key."""
+        self.gallery_device_repository = gallery_device_repository or GalleryDeviceRepositoryImpl()
+        self.detected_node_repository = detected_node_repository or DetectedNodeRepositoryImpl()
+        self.client = client or BackendGalleryDeviceClient()
+        self.node_key = (os.getenv("EDGE_NODE_KEY", "") if node_key is None else node_key).strip()
+
+    def is_node_key(self, api_key: str | None) -> bool:
+        """Compare a presented key with the gallery node key in constant time."""
+        return (bool(self.node_key) and isinstance(api_key, str)
+                and hmac.compare_digest(api_key.encode("utf-8"), self.node_key.encode("utf-8")))
+
+    def authenticate_device(self, device_id: str, api_key: str,
+                            device_type: DeviceType | None = None) -> GalleryDevice | None:
+        """Accept a node with the gallery node key and the serial number of an active gallery device.
+
+        A node that presents the key but is not a gallery device yet is kept
+        as detected. The REST API hears about it at once the first time, or
+        when the node tells its type; afterwards the synchronization reports it.
+
+        Returns:
+            The gallery device, or ``None`` when the node is not accepted.
+        """
+        if not self.is_node_key(api_key):
+            return None
+        device = self.gallery_device_repository.find_by_device_id(device_id)
+        if device is not None:
+            return device if device.active else None
+        known = self.detected_node_repository.find_by_device_id(device_id)
+        node = self.detected_node_repository.save(DetectedNode(
+            device_id, device_type or (known.device_type if known else None), datetime.now(UTC)))
+        if known is None or (device_type is not None and device_type != known.device_type):
+            self.client.report_detection(node.device_id, node.device_type)
+        return None
+
+    def synchronize(self) -> bool:
+        """Download the gallery devices and report again the nodes that still wait.
+
+        Returns:
+            ``False`` when the REST API could not be reached; the stored
+            devices are kept, so the gallery keeps working offline.
+        """
+        devices = self.client.fetch_devices()
+        if devices is None:
+            return False
+        self.gallery_device_repository.replace_all(devices)
+        registered = {device.device_id for device in devices}
+        for node in self.detected_node_repository.find_all():
+            if node.device_id in registered:
+                self.detected_node_repository.delete(node.device_id)
+            else:
+                self.client.report_detection(node.device_id, node.device_type)
+        return True
 
 
 class UserAuthenticationService:
