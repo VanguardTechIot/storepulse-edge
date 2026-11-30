@@ -12,7 +12,7 @@ Edge gateway API of **StorePulse**, the IoT platform of VanguardTech for commerc
 
 ## Stack
 
-- Python 3, Flask 3.1 (REST blueprints).
+- Python 3, Flask 3.1 and Flask OpenAPI (REST blueprints and interactive API documentation).
 - Peewee ORM 4.5 over local SQLite (`storepulse_edge.db`), configured for WAL/concurrency.
 - Pydantic 2.13 for request payload validation.
 - PyJWT 2.10 for verifying user JWT access tokens issued by `storepulse-platform`.
@@ -21,12 +21,19 @@ Edge gateway API of **StorePulse**, the IoT platform of VanguardTech for commerc
 ## Getting started
 
 ```bash
-cp .env.example .env.development   # set BACKEND_API_URL and JWT_SECRET
+cp .env.example .env.development   # set BACKEND_API_URL, BACKEND_EDGE_KEY, EDGE_NODE_KEY and JWT_SECRET
 pip install -r requirements.txt
 python main.py                     # http://0.0.0.0:5000 (runs background sync thread)
 flask --app main run               # HTTP server only, without background sync
 python -m unittest discover -s test
 ```
+
+With the server running, open `http://127.0.0.1:5000/openapi/` for the
+interactive Swagger UI. The OpenAPI document is available at
+`http://127.0.0.1:5000/openapi/openapi.json`. Use the **BearerAuth** scheme
+for administrator and analytics endpoints, and **DeviceApiKey** for device
+authentication and telemetry. The documentation UI is intended for local
+development and should not be exposed publicly without access controls.
 
 | Variable | Purpose |
 |---|---|
@@ -36,7 +43,8 @@ python -m unittest discover -s test
 | `EDGE_DATABASE_PATH` | Path to the local SQLite database file (`storepulse_edge.db`). |
 | `EDGE_SYNC_INTERVAL_SECONDS` | Interval in seconds between background synchronization cycles (`30`). |
 | `EDGE_MAX_STORED_TELEMETRY` | Maximum number of telemetry records retained locally (`10000`). |
-| `BACKEND_API_URL`, `BACKEND_API_TOKEN` | Base URL (`http://localhost:8080/api/v1`) and bearer token for `storepulse-platform`. |
+| `BACKEND_API_URL`, `BACKEND_EDGE_KEY` | Base URL (`http://localhost:8080/api/v1`) and key of this edge gateway for `storepulse-platform`, sent as `X-Edge-Key`; the same value as `EDGE_BOOTSTRAP_KEY` in the REST API. It never expires. |
+| `EDGE_NODE_KEY` | Key flashed in every node of the gallery (`API_KEY` in the firmware). Nodes with this key are accepted once the administrator registers their serial number in a stand. |
 | `JWT_SECRET`, `JWT_ISSUER` | Base64 signing key and issuer (`storepulse-rest-api`) shared with `storepulse-platform`. |
 
 ## Architecture
@@ -53,11 +61,18 @@ The service is structured by **Bounded Context**, each organized into the same f
 
 | Package | Bounded Context | Responsibility |
 |---|---|---|
-| `iam/` | Identity and Access Management | Node registration linked to `platform_device_id`, `X-API-Key` issuance/rotation/revocation, node authentication and administrator JWT verification. |
+| `iam/` | Identity and Access Management | Node registration linked to `platform_device_id`, `X-API-Key` issuance/rotation/revocation, gallery node key with detection of new nodes, node authentication and administrator JWT verification. |
 | `monitoring/` | Service Execution and Monitoring | Telemetry, supply voltage and buffered event ingestion (`X-API-Key`), SQLite retention cap, background sync scheduler, and forwarding to Safety and Analytics. |
 | `safety/` | Service Execution and Monitoring (safety) | Safety rule synchronization from the platform (with local fallback defaults) and threshold evaluation per measurement. |
 | `analytics/` | Edge Analytics | Local sensor aggregations (`SensorAggregate`), node health & 18650 battery backup state (`NodeHealthSnapshot`), consolidated local notifications (`LocalNotification`), and overview/device REST endpoints. |
 | `shared/` | Shared kernel | SQLite Peewee connection configuration, startup table initialization, and `BackendClient` HTTP client. |
+
+## Connecting new nodes
+
+1. Set `BACKEND_EDGE_KEY` (same value as `EDGE_BOOTSTRAP_KEY` in the REST API) and `EDGE_NODE_KEY` in `.env.development`.
+2. Flash each node with its own `DEVICE_ID` and `API_KEY` = `EDGE_NODE_KEY`, and turn it on.
+3. The node appears in the web application under **Devices → Pending registration**; the administrator chooses its stand and registers it.
+4. Within `EDGE_SYNC_INTERVAL_SECONDS`, the Edge downloads the registered devices and accepts the telemetry of the node.
 
 ## REST API Endpoints
 
@@ -67,7 +82,7 @@ Every endpoint lives under `/api/v1`.
 
 | Method and path | Auth | Purpose |
 |---|---|---|
-| `POST /api/v1/iam/authentications` | `X-API-Key` | Authenticate an ESP32 node on startup with `device_id` and `X-API-Key`. |
+| `POST /api/v1/iam/authentications` | `X-API-Key` | Authenticate an ESP32 node on startup with `device_id`, optional `device_type` and `X-API-Key`. With the gallery node key, an unknown node answers `403` and is reported to the REST API as detected. |
 | `GET /api/v1/iam/devices` | `Bearer` (Admin) | List registered devices in the Edge gateway (without keys). |
 | `POST /api/v1/iam/devices` | `Bearer` (Admin) | Register a node linked to `platform_device_id` and issue its `api_key`. |
 | `POST /api/v1/iam/devices/<device_id>/api-keys` | `Bearer` (Admin) | Rotate the `api_key` of an active device, invalidating the previous key. |

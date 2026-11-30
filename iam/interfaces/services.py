@@ -4,14 +4,16 @@ Exposes the IAM routes and adapts request data to the IAM application use
 cases. It owns no domain logic: it parses requests, picks the credential each
 route requires and maps results and errors to HTTP responses.
 
-- Nodes authenticate with their identifier and the ``X-API-Key`` header.
+- Nodes authenticate with their identifier and the ``X-API-Key`` header: their
+  own key, or the gallery node key once the administrator registered them.
 - The gallery administrator manages devices with the access token issued by
   the REST API, sent as ``Authorization: Bearer <token>``.
 """
 
 from datetime import datetime
 
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Response, current_app, jsonify, request
+from flask_openapi import APIBlueprint, Tag
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from werkzeug.exceptions import UnsupportedMediaType
 
@@ -25,7 +27,11 @@ from iam.domain.entities import Device
 from iam.domain.errors import DeviceRevoked
 from iam.domain.value_objects import AuthenticatedUser, DeviceType
 
-iam_api = Blueprint("iam_api", __name__)
+iam_api = APIBlueprint(
+    "iam_api",
+    __name__,
+    abp_tags=[Tag(name="IAM", description="Device registration and authentication.")],
+)
 
 _BEARER_PREFIX = "Bearer "
 
@@ -36,6 +42,7 @@ class DeviceAuthenticationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     device_id: str = Field(..., min_length=1, max_length=64, description="Hardware identifier of the node.")
+    device_type: DeviceType | None = Field(None, description="Function of the node, reported while it waits for approval.")
 
 
 class DeviceRegistrationRequest(BaseModel):
@@ -48,17 +55,62 @@ class DeviceRegistrationRequest(BaseModel):
     platform_device_id: int = Field(..., gt=0, description="Identifier of the IoT device in the REST API.")
 
 
-@iam_api.route("/api/v1/iam/authentications", methods=["POST"])
+class DevicePath(BaseModel):
+    """Path parameters for device lifecycle operations."""
+
+    device_id: str = Field(..., min_length=1, max_length=64, description="Hardware identifier of the node.")
+
+
+@iam_api.post(
+    "/api/v1/iam/authentications",
+    summary="Authenticate a device",
+    description="Validate a registered device's identifier and API key.",
+    security=[{"DeviceApiKey": []}],
+    request_body={
+        "required": True,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["device_id"],
+                    "properties": {
+                        "device_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "device_type": {
+                            "type": "string",
+                            "enum": [
+                                "INTRUSION_NODE",
+                                "CAMERA_NODE",
+                                "SMOKE_NODE",
+                                "CONSUMPTION_NODE",
+                                "COMMON_AREA_NODE",
+                            ],
+                        },
+                    },
+                },
+            },
+        },
+    },
+    responses={
+        200: {"description": "Device authenticated."},
+        400: {"description": "Invalid request payload."},
+        401: {"description": "Missing or invalid device API key."},
+        403: {"description": "Gallery node key accepted; the node waits for the administrator."},
+    },
+)
 def authenticate_device():
     """Authenticate a node with its identifier and API key (MS-02).
 
     The identifier travels in the JSON body and the API key in the
     ``X-API-Key`` header. Nodes call it when they start (section 5.6, flow 1).
 
+    A node with the gallery node key that is not registered yet is reported
+    to the REST API, so the administrator can register it in a stand.
+
     Responses:
         ``200`` when the device is registered, active and the key matches;
         ``400`` for invalid JSON or a malformed payload; ``401`` for a missing
-        or rejected credential; ``415`` for a non-JSON request.
+        or rejected credential; ``403`` when the node waits for the
+        administrator; ``415`` for a non-JSON request.
     """
     authentication_request = _parse_json(DeviceAuthenticationRequest)
     api_key = request.headers.get("X-API-Key")
@@ -66,16 +118,61 @@ def authenticate_device():
         return jsonify({"error": "Missing X-API-Key"}), 401
 
     device = _device_service().authenticate_device(authentication_request.device_id, api_key)
-    if device is None:
-        return jsonify({"error": "Invalid device_id or API key"}), 401
-    return jsonify({
-        "device_id": device.device_id,
-        "device_type": device.device_type.value,
-        "authenticated": True,
-    }), 200
+    if device is not None:
+        return jsonify({
+            "device_id": device.device_id,
+            "device_type": device.device_type.value,
+            "authenticated": True,
+        }), 200
+
+    gallery_devices = _gallery_device_service()
+    gallery_device = gallery_devices.authenticate_device(
+        authentication_request.device_id, api_key, authentication_request.device_type)
+    if gallery_device is not None:
+        return jsonify({"device_id": gallery_device.device_id, "authenticated": True}), 200
+    if gallery_devices.is_node_key(api_key):
+        return jsonify({"error": "Device waits for the administrator to register it in a stand"}), 403
+    return jsonify({"error": "Invalid device_id or API key"}), 401
 
 
-@iam_api.route("/api/v1/iam/devices", methods=["POST"])
+@iam_api.post(
+    "/api/v1/iam/devices",
+    summary="Register a device",
+    description="Register a node and issue its one-time API key. Administrator access is required.",
+    security=[{"BearerAuth": []}],
+    request_body={
+        "required": True,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["device_id", "device_type", "platform_device_id"],
+                    "properties": {
+                        "device_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "device_type": {
+                            "type": "string",
+                            "enum": [
+                                "INTRUSION_NODE",
+                                "CAMERA_NODE",
+                                "SMOKE_NODE",
+                                "CONSUMPTION_NODE",
+                                "COMMON_AREA_NODE",
+                            ],
+                        },
+                        "platform_device_id": {"type": "integer", "minimum": 1},
+                    },
+                },
+            },
+        },
+    },
+    responses={
+        201: {"description": "Device registered; the API key is returned once."},
+        400: {"description": "Invalid request payload."},
+        401: {"description": "Missing or invalid administrator token."},
+        403: {"description": "Administrator role required."},
+        409: {"description": "Device or platform device is already registered."},
+    },
+)
 def register_device():
     """Register a node and issue its API key. Gallery administrator only.
 
@@ -100,7 +197,17 @@ def register_device():
     return _with_api_key(device, api_key, 201)
 
 
-@iam_api.route("/api/v1/iam/devices", methods=["GET"])
+@iam_api.get(
+    "/api/v1/iam/devices",
+    summary="List registered devices",
+    description="List devices registered in this Edge gateway. Administrator access is required.",
+    security=[{"BearerAuth": []}],
+    responses={
+        200: {"description": "Registered devices; API keys are never included."},
+        401: {"description": "Missing or invalid administrator token."},
+        403: {"description": "Administrator role required."},
+    },
+)
 def list_devices():
     """List the registered devices, the most recent first. Gallery administrator only.
 
@@ -112,8 +219,20 @@ def list_devices():
     return jsonify([_device_resource(device) for device in _device_service().list_devices(operator)]), 200
 
 
-@iam_api.route("/api/v1/iam/devices/<device_id>/api-keys", methods=["POST"])
-def rotate_api_key(device_id: str):
+@iam_api.post(
+    "/api/v1/iam/devices/<device_id>/api-keys",
+    summary="Rotate a device API key",
+    description="Issue a new API key and immediately invalidate the previous key.",
+    security=[{"BearerAuth": []}],
+    responses={
+        201: {"description": "New API key issued and returned once."},
+        401: {"description": "Missing or invalid administrator token."},
+        403: {"description": "Administrator role required."},
+        404: {"description": "Device not found."},
+        409: {"description": "Device has been revoked."},
+    },
+)
+def rotate_api_key(path: DevicePath):
     """Issue a new API key for an active device (SP-06). Gallery administrator only.
 
     The previous key stops working immediately.
@@ -124,12 +243,24 @@ def rotate_api_key(device_id: str):
         administrator; ``404`` for an unknown device; ``409`` for a revoked one.
     """
     operator = _authenticated_user()
-    device, api_key = _device_service().rotate_api_key(device_id, operator)
+    device, api_key = _device_service().rotate_api_key(path.device_id, operator)
     return _with_api_key(device, api_key, 201)
 
 
-@iam_api.route("/api/v1/iam/devices/<device_id>/revocation", methods=["POST"])
-def revoke_device(device_id: str):
+@iam_api.post(
+    "/api/v1/iam/devices/<device_id>/revocation",
+    summary="Revoke a device",
+    description="Permanently revoke a device's access. Administrator access is required.",
+    security=[{"BearerAuth": []}],
+    responses={
+        200: {"description": "Device revoked."},
+        401: {"description": "Missing or invalid administrator token."},
+        403: {"description": "Administrator role required."},
+        404: {"description": "Device not found."},
+        409: {"description": "Device was already revoked."},
+    },
+)
+def revoke_device(path: DevicePath):
     """Withdraw the access of a device permanently. Gallery administrator only.
 
     Responses:
@@ -138,7 +269,7 @@ def revoke_device(device_id: str):
         unknown device; ``409`` when it was already revoked.
     """
     operator = _authenticated_user()
-    return jsonify(_device_resource(_device_service().revoke_device(device_id, operator))), 200
+    return jsonify(_device_resource(_device_service().revoke_device(path.device_id, operator))), 200
 
 
 @iam_api.errorhandler(UnsupportedMediaType)
@@ -194,6 +325,11 @@ def _handle_device_revoked(error: DeviceRevoked):
 def _device_service():
     """IAM device use cases, composed by the application factory."""
     return current_app.extensions["iam_device_service"]
+
+
+def _gallery_device_service():
+    """IAM use cases of the nodes with the gallery node key, composed by the application factory."""
+    return current_app.extensions["iam_gallery_device_service"]
 
 
 def _authenticated_user() -> AuthenticatedUser:

@@ -3,7 +3,8 @@
 The values come from ``.env.<APP_ENV>`` (``development`` by default); variables
 already set in the process take precedence. The file is also loaded into
 ``os.environ``, because some components read their settings there directly:
-``BackendClient`` (``BACKEND_API_URL``, ``BACKEND_API_TOKEN``) and
+``BackendClient`` (``BACKEND_API_URL``, ``BACKEND_EDGE_KEY``),
+``GalleryDeviceApplicationService`` (``EDGE_NODE_KEY``) and
 ``SynchronizationScheduler`` (``EDGE_SYNC_INTERVAL_SECONDS``).
 
 Every value the application factory needs is validated here, so a wrong
