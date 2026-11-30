@@ -2,6 +2,7 @@ import os
 import threading
 
 from analytics.interfaces.acl.analytics_context_facade import AnalyticsContextFacade
+from iam.application.services import GalleryDeviceApplicationService
 from iam.interfaces.acl.iam_context_facade import IamContextFacade
 from monitoring.application.errors import DeviceAuthenticationFailed
 from monitoring.domain.services import TelemetryService
@@ -77,4 +78,5 @@ class SynchronizationScheduler:
         while not self.stop_event.wait(self.interval):
             with db.connection_context():
                 SafetyRuleApplicationService().refresh_from_backend()
-                TelemetryApplicationService().synchronize_pending()
+                GalleryDeviceApplicationService().synchronize()
+                TelemetryApplicationService().synchronize_pending()

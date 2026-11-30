@@ -6,7 +6,7 @@ wires the Flask application, configures the local SQLite database, registers
 the Blueprints of every bounded context and composes their application
 services:
 
-- **IAM**: device API keys and the users' access tokens.
+- **IAM**: device API keys, the gallery node key and the users' access tokens.
 - **Monitoring**: telemetry reception and synchronization with the REST API.
 - **Safety**: safety rules that evaluate each measurement locally.
 - **Analytics**: local telemetry aggregations, node health diagnostics, and consolidated alerts.
@@ -30,8 +30,12 @@ from analytics.infrastructure.models import (
 )
 from analytics.interfaces.rest_services import analytics_api
 from config import load_config
-from iam.application.services import DeviceApplicationService, UserAuthenticationService
-from iam.infrastructure.models import Device
+from iam.application.services import (
+    DeviceApplicationService,
+    GalleryDeviceApplicationService,
+    UserAuthenticationService,
+)
+from iam.infrastructure.models import DetectedNodeModel, Device, GalleryDeviceModel
 from iam.infrastructure.tokens import JwtTokenVerifier
 from iam.interfaces.services import iam_api
 from monitoring.application.services import SynchronizationScheduler
@@ -69,7 +73,7 @@ def create_app() -> OpenAPI:
                 "type": "apiKey",
                 "in": "header",
                 "name": "X-API-Key",
-                "description": "API key issued by the Edge gateway for a registered device.",
+                "description": "API key issued by the Edge gateway for a registered device, or the gallery node key.",
             },
         },
     )
@@ -77,6 +81,8 @@ def create_app() -> OpenAPI:
     configure_database(app.config["EDGE_DATABASE_PATH"])
     init_db([
         Device,
+        GalleryDeviceModel,
+        DetectedNodeModel,
         TelemetryModel,
         MeasurementModel,
         SafetyRuleModel,
@@ -87,6 +93,7 @@ def create_app() -> OpenAPI:
     with db.connection_context():
         upgrade_telemetry_table()
         SafetyRuleApplicationService().ensure_rules()
+        GalleryDeviceApplicationService().synchronize()
 
     app.register_api(iam_api)
     app.register_api(monitoring_api)
@@ -94,6 +101,7 @@ def create_app() -> OpenAPI:
     app.register_api(analytics_api)
 
     app.extensions["iam_device_service"] = DeviceApplicationService()
+    app.extensions["iam_gallery_device_service"] = GalleryDeviceApplicationService()
     app.extensions["iam_user_authentication_service"] = UserAuthenticationService(
         JwtTokenVerifier(app.config["JWT_SECRET"], app.config["JWT_ISSUER"])
     )
@@ -119,4 +127,4 @@ if __name__ == "__main__":
     # requests, so the synchronization thread starts there and is not duplicated.
     if not app.config["DEBUG"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         SynchronizationScheduler().start()
-    app.run(debug=app.config["DEBUG"], host=app.config["EDGE_HOST"], port=app.config["EDGE_PORT"])
+    app.run(debug=app.config["DEBUG"], host=app.config["EDGE_HOST"], port=app.config["EDGE_PORT"])
