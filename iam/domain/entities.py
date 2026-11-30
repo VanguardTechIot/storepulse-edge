@@ -1,4 +1,4 @@
-"""IAM aggregate roots."""
+"""IAM aggregate roots and entities."""
 
 import re
 from dataclasses import dataclass, replace
@@ -146,3 +146,75 @@ def _as_utc(value: datetime, name: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must include a timezone")
     return value.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class GalleryDevice:
+    """IoT device of the gallery registered in the REST API (entity).
+
+    The edge gateway downloads them periodically and accepts the nodes that
+    present the gallery node key and one of these serial numbers.
+
+    Attributes:
+        device_id: Serial number of the device, in upper case, the same
+            ``DEVICE_ID`` the node sends.
+        platform_device_id: Identifier of the IoT device in the REST API.
+        active: Whether the administrator keeps the device active.
+    """
+
+    device_id: str
+    platform_device_id: int
+    active: bool
+
+    def __post_init__(self) -> None:
+        """Normalize the serial number and check the platform identifier.
+
+        Raises:
+            ValueError: The serial number is empty or the identifier is not positive.
+        """
+        if not isinstance(self.device_id, str) or not self.device_id.strip():
+            raise ValueError("Gallery device serial number cannot be empty")
+        object.__setattr__(self, "device_id", normalize_serial_number(self.device_id))
+        if (not isinstance(self.platform_device_id, int) or isinstance(self.platform_device_id, bool)
+                or self.platform_device_id <= 0):
+            raise ValueError("Platform device identifier must be a positive integer")
+
+
+@dataclass(frozen=True)
+class DetectedNode:
+    """Node that presented the gallery node key but is not a gallery device yet (entity).
+
+    It waits for the administrator to register it in a stand from the web
+    application; meanwhile the edge gateway reports it to the REST API.
+
+    Attributes:
+        device_id: Serial number the node sends, in upper case.
+        device_type: Function the node reports, or ``None`` when its firmware
+            does not send it; the administrator then chooses it.
+        detected_at: UTC moment of the last detection.
+    """
+
+    device_id: str
+    device_type: DeviceType | None
+    detected_at: datetime
+
+    def __post_init__(self) -> None:
+        """Normalize the serial number and the moment.
+
+        Raises:
+            ValueError: The serial number is not valid.
+            TypeError: The device type is neither a ``DeviceType`` nor ``None``.
+        """
+        if not isinstance(self.device_id, str) or not _DEVICE_ID_PATTERN.match(self.device_id.strip()):
+            raise ValueError(
+                "Device identifier must have 1 to 64 letters, digits, '.', '_', ':' or '-'"
+            )
+        object.__setattr__(self, "device_id", normalize_serial_number(self.device_id))
+        if self.device_type is not None and not isinstance(self.device_type, DeviceType):
+            raise TypeError("Device type must be a DeviceType")
+        object.__setattr__(self, "detected_at", _as_utc(self.detected_at, "Detection time"))
+
+
+def normalize_serial_number(device_id: str) -> str:
+    """Serial number as the REST API stores it: trimmed and in upper case."""
+    return device_id.strip().upper()
